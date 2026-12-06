@@ -115,30 +115,32 @@ jobs:
               f.write(content)
           EOF
 
-      - name: Configure TDLib Core
+      - name: Configure TDLib Core with JNI support
         shell: bash
         run: |
           cd td
-          mkdir -p build
-          cd build
+          mkdir -p jnibuild
+          cd jnibuild
 
           cmake -G "Visual Studio 17 2022" -A x64 \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_TOOLCHAIN_FILE="${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake" \
             -DVCPKG_TARGET_TRIPLET=x64-windows-static \
+            -DTD_ENABLE_JNI=ON \
+            -DJAVA_HOME="$JAVA_HOME_CMAKE" \
             -DCMAKE_INSTALL_PREFIX:PATH=../example/java/td \
             ..
 
       - name: Build TDLib Core
         shell: pwsh
         run: |
-          cd td/build
+          cd td/jnibuild
           cmake --build . --config Release --parallel 4
 
       - name: Install TDLib Core
         shell: pwsh
         run: |
-          cd td/build
+          cd td/jnibuild
           cmake --install . --config Release
 
       - name: Configure JSON Java Wrapper
@@ -235,21 +237,22 @@ jobs:
           cd td
           git checkout ${{ needs.get-tdlib-version.outputs.commit_sha }}
 
-      - name: Configure TDLib Core
+      - name: Configure TDLib Core with JNI support
         run: |
           cd td
-          mkdir -p build
-          cd build
+          mkdir -p jnibuild
+          cd jnibuild
           cmake \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake \
             -DVCPKG_TARGET_TRIPLET=x64-linux \
+            -DTD_ENABLE_JNI=ON \
             -DCMAKE_INSTALL_PREFIX:PATH=../example/java/td \
             ..
 
       - name: Build and Install TDLib Core
         run: |
-          cd td/build
+          cd td/jnibuild
           cmake --build . --target install --parallel $(nproc)
 
       - name: Patch CMakeLists.txt to skip build_java and javadoc
@@ -407,7 +410,9 @@ jobs:
           java-version: '17'
 
       - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
 
       - name: Install Android NDK and CMake
         run: |
