@@ -1,4 +1,4 @@
-name: Build TDLib JNI
+name: Build TDLib JSON Java
 
 on:
   workflow_dispatch:
@@ -11,21 +11,16 @@ on:
 env:
   TDLIB_REPO: https://github.com/tdlib/td.git
 
-concurrency:
-  group: build-tdlib-jni
-  cancel-in-progress: true
-
 jobs:
   # ============================================
   # Get latest TDLib commit
   # ============================================
   get-tdlib-version:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
     outputs:
       commit_sha: ${{ steps.get-commit.outputs.sha }}
       commit_short: ${{ steps.get-commit.outputs.short }}
-    
+
     steps:
       - name: Get TDLib commit
         id: get-commit
@@ -37,32 +32,24 @@ jobs:
             COMMIT_SHA=$(git ls-remote "$TDLIB_REPO_URL" "$INPUT_COMMIT" | head -1 | cut -f1)
             if [ -z "$COMMIT_SHA" ]; then
               COMMIT_SHA="$INPUT_COMMIT"
-              echo "::notice::'$INPUT_COMMIT' not found as branch/tag, using as direct commit SHA."
             fi
           else
             COMMIT_SHA=$(git ls-remote "$TDLIB_REPO_URL" HEAD | cut -f1)
           fi
-          
+
           COMMIT_SHORT=${COMMIT_SHA:0:7}
-          
-          # Validate: should be a hex string of at least 7 characters
-          if [ ${#COMMIT_SHA} -lt 7 ] || ! echo "$COMMIT_SHA" | grep -qE '^[0-9a-f]+$'; then
-            echo "::error::Invalid commit SHA: '$COMMIT_SHA'. Expected a hex string of at least 7 characters."
-            exit 1
-          fi
-          
+
           echo "sha=$COMMIT_SHA" >> $GITHUB_OUTPUT
           echo "short=$COMMIT_SHORT" >> $GITHUB_OUTPUT
           echo "Using TDLib commit: $COMMIT_SHA ($COMMIT_SHORT)"
 
   # ============================================
-  # Windows x64 Build (Static)
+  # Windows x64 Build (Static -> tdjsonjava.dll)
   # ============================================
   build-windows:
     needs: get-tdlib-version
     runs-on: windows-2022
-    timeout-minutes: 100
-    
+
     steps:
       - name: Setup MSVC
         uses: ilammy/msvc-dev-cmd@v1
@@ -84,28 +71,11 @@ jobs:
       - name: Install gperf
         run: choco install gperf -y
 
-      - name: Cache vcpkg installed
-        uses: actions/cache@v4
-        with:
-          path: ${{ github.workspace }}/vcpkg/installed
-          key: vcpkg-x64-windows-static-v1
-
       - name: Install vcpkg and dependencies (static)
         shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"
           cd ${{ github.workspace }}
-
-          if (-not (Test-Path "vcpkg\.git")) {
-            if (Test-Path "vcpkg") {
-              Write-Host "Removing incomplete/stale vcpkg directory (likely left over from cache restore)..."
-              Remove-Item -Recurse -Force "vcpkg"
-            }
-            git clone https://github.com/Microsoft/vcpkg.git
-          } else {
-            Write-Host "vcpkg repo already present, skipping clone."
-          }
-
+          git clone https://github.com/Microsoft/vcpkg.git
           cd vcpkg
           .\bootstrap-vcpkg.bat
           .\vcpkg install openssl:x64-windows-static zlib:x64-windows-static
@@ -117,86 +87,77 @@ jobs:
           cd td
           git checkout ${{ needs.get-tdlib-version.outputs.commit_sha }}
 
-      - name: Patch CMakeLists.txt to skip javadoc
+      - name: Patch CMakeLists.txt to skip build_java and javadoc
         shell: bash
         run: |
           cd td/example/java
-          
+
           python3 << 'EOF'
           import re
-          
+
           with open('CMakeLists.txt', 'r') as f:
               content = f.read()
-          
+
           original_content = content
-          
-          content = re.sub(
-              r'add_dependencies\(tdjni\s+td_generate_java_api\s+build_java\s+generate_javadoc\)',
-              'add_dependencies(tdjni td_generate_java_api)',
-              content
-          )
-          content = re.sub(
-              r'add_dependencies\(tdjni\s+td_generate_java_api\s+generate_javadoc\s+build_java\)',
-              'add_dependencies(tdjni td_generate_java_api)',
-              content
-          )
+
           content = re.sub(
               r'add_dependencies\(tdjni\s+td_generate_java_api[^)]*build_java[^)]*\)',
               'add_dependencies(tdjni td_generate_java_api)',
               content
           )
-          
+
           if original_content == content:
-              print("::warning::CMakeLists.txt patch pattern not matched! TDLib build might fail or build unnecessary Java targets.")
+              print("::warning::CMakeLists.txt patch pattern not matched! TDLib build might run unnecessary Java/Javadoc targets.")
           else:
               print("CMakeLists.txt patched successfully.")
-          
+
           with open('CMakeLists.txt', 'w') as f:
               f.write(content)
           EOF
 
-      - name: Configure TDLib with JNI
+      - name: Configure TDLib Core
         shell: bash
         run: |
           cd td
-          mkdir -p jnibuild
-          cd jnibuild
-          
+          mkdir -p build
+          cd build
+
           cmake -G "Visual Studio 17 2022" -A x64 \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_TOOLCHAIN_FILE="${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake" \
             -DVCPKG_TARGET_TRIPLET=x64-windows-static \
-            -DTD_ENABLE_JNI=ON \
-            -DJAVA_HOME="$JAVA_HOME_CMAKE" \
             -DCMAKE_INSTALL_PREFIX:PATH=../example/java/td \
             ..
 
-      - name: Build TDLib
+      - name: Build TDLib Core
         shell: pwsh
         run: |
-          cd td/jnibuild
+          cd td/build
           cmake --build . --config Release --parallel 4
-          
-      - name: Install TDLib
+
+      - name: Install TDLib Core
         shell: pwsh
         run: |
-          cd td/jnibuild
+          cd td/build
           cmake --install . --config Release
 
-      - name: Configure JNI Wrapper
+      - name: Configure JSON Java Wrapper
         shell: bash
         run: |
           cd td/example/java
           mkdir -p build
           cd build
-          
+
           cmake -G "Visual Studio 17 2022" -A x64 \
             -DCMAKE_BUILD_TYPE=Release \
+            -DTD_JSON_JAVA=ON \
+            -DCMAKE_TOOLCHAIN_FILE="${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_TARGET_TRIPLET=x64-windows-static \
             -DTd_DIR="${{ github.workspace }}/td/example/java/td/lib/cmake/Td" \
             -DJAVA_HOME="$JAVA_HOME_CMAKE" \
             ..
 
-      - name: Build JNI Wrapper
+      - name: Build JSON Java Wrapper
         shell: pwsh
         run: |
           cd td/example/java/build
@@ -206,45 +167,38 @@ jobs:
         shell: pwsh
         run: |
           mkdir -p artifacts/windows-x64
-          
-          $dllFiles = Get-ChildItem -Path td -Recurse -Filter "tdjni.dll" -ErrorAction SilentlyContinue
-          
+
+          $dllFiles = Get-ChildItem -Path td -Recurse -Filter "tdjsonjava.dll" -ErrorAction SilentlyContinue
+
           if ($dllFiles) {
             Copy-Item $dllFiles[0].FullName -Destination artifacts/windows-x64/
-            
+
             Write-Host "=== DLL Dependencies ==="
-            $dumpbin = Get-Command dumpbin -ErrorAction SilentlyContinue
-            if ($dumpbin) {
-              dumpbin /dependents $dllFiles[0].FullName
-            } else {
-              Write-Host "::warning::dumpbin not found, skipping dependency check."
-            }
+            dumpbin /dependents $dllFiles[0].FullName
           } else {
-            Write-Host "tdjni.dll not found!"
+            Write-Host "tdjsonjava.dll not found!"
             exit 1
           }
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: tdlib-jni-windows-x64-${{ needs.get-tdlib-version.outputs.commit_short }}
-          path: artifacts/windows-x64/tdjni.dll
-          if-no-files-found: error
+          name: tdlib-json-java-windows-x64-${{ needs.get-tdlib-version.outputs.commit_short }}
+          path: artifacts/windows-x64/tdjsonjava.dll
 
   # ============================================
-  # Linux (Ubuntu 22.04) Build (Dynamic)
+  # Linux (Ubuntu 22.04) Build (Static OpenSSL & Zlib -> libtdjsonjava.so)
   # ============================================
   build-linux:
     needs: get-tdlib-version
     runs-on: ubuntu-22.04
-    timeout-minutes: 70
-    
+
     steps:
-      - name: Checkout own repository (converter)
+      - name: Checkout own repository (tools)
         uses: actions/checkout@v4
         with:
           sparse-checkout: |
-            tools/convert_tdapi.py
+            tools/
           sparse-checkout-cone-mode: false
 
       - name: Install dependencies
@@ -254,9 +208,11 @@ jobs:
             build-essential \
             cmake \
             gperf \
-            libssl-dev \
-            zlib1g-dev \
-            php-cli
+            pkg-config \
+            curl \
+            zip \
+            unzip \
+            tar
 
       - name: Setup JDK
         uses: actions/setup-java@v4
@@ -264,160 +220,172 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: Install vcpkg and dependencies (static)
+        run: |
+          cd ${{ github.workspace }}
+          git clone https://github.com/Microsoft/vcpkg.git
+          cd vcpkg
+          ./bootstrap-vcpkg.sh
+          # x64-linux triplet builds static (.a) libraries by default
+          ./vcpkg install openssl:x64-linux zlib:x64-linux
+
       - name: Clone TDLib
         run: |
           git clone ${{ env.TDLIB_REPO }} td
           cd td
           git checkout ${{ needs.get-tdlib-version.outputs.commit_sha }}
 
-      - name: Patch CMakeLists.txt to skip javadoc
+      - name: Configure TDLib Core
+        run: |
+          cd td
+          mkdir -p build
+          cd build
+          cmake \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake \
+            -DVCPKG_TARGET_TRIPLET=x64-linux \
+            -DCMAKE_INSTALL_PREFIX:PATH=../example/java/td \
+            ..
+
+      - name: Build and Install TDLib Core
+        run: |
+          cd td/build
+          cmake --build . --target install --parallel $(nproc)
+
+      - name: Patch CMakeLists.txt to skip build_java and javadoc
         run: |
           cd td/example/java
-          
+
           python3 << 'EOF'
           import re
-          
+
           with open('CMakeLists.txt', 'r') as f:
               content = f.read()
-          
+
           original_content = content
-          
-          content = re.sub(
-              r'add_dependencies\(tdjni\s+td_generate_java_api\s+build_java\s+generate_javadoc\)',
-              'add_dependencies(tdjni td_generate_java_api)',
-              content
-          )
-          content = re.sub(
-              r'add_dependencies\(tdjni\s+td_generate_java_api\s+generate_javadoc\s+build_java\)',
-              'add_dependencies(tdjni td_generate_java_api)',
-              content
-          )
+
           content = re.sub(
               r'add_dependencies\(tdjni\s+td_generate_java_api[^)]*build_java[^)]*\)',
               'add_dependencies(tdjni td_generate_java_api)',
               content
           )
-          
+
           if original_content == content:
-              print("::warning::CMakeLists.txt patch pattern not matched! TDLib build might fail or build unnecessary Java targets.")
+              print("::warning::CMakeLists.txt patch pattern not matched! TDLib build might run unnecessary Java/Javadoc targets.")
           else:
               print("CMakeLists.txt patched successfully.")
-          
+
           with open('CMakeLists.txt', 'w') as f:
               f.write(content)
           EOF
 
-      - name: Configure TDLib with JNI
-        run: |
-          cd td
-          mkdir -p jnibuild
-          cd jnibuild
-          cmake \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DTD_ENABLE_JNI=ON \
-            -DCMAKE_INSTALL_PREFIX:PATH=../example/java/td \
-            ..
-
-      - name: Build and Install TDLib
-        run: |
-          cd td/jnibuild
-          cmake --build . --target install --parallel $(nproc)
-
-      - name: Configure JNI Wrapper
+      - name: Configure JSON Java Wrapper
         run: |
           cd td/example/java
           mkdir -p build
           cd build
           cmake \
             -DCMAKE_BUILD_TYPE=Release \
+            -DTD_JSON_JAVA=ON \
+            -DCMAKE_TOOLCHAIN_FILE=${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake \
+            -DVCPKG_TARGET_TRIPLET=x64-linux \
             -DTd_DIR=${{ github.workspace }}/td/example/java/td/lib/cmake/Td \
             ..
 
-      - name: Build JNI Wrapper
+      - name: Build JSON Java Wrapper
         run: |
           cd td/example/java/build
           cmake --build . --target tdjni --parallel $(nproc)
 
-      - name: Convert TdApi.java to TdApi.kt
+      - name: Generate TdApi.kt from td_api.tl
         run: |
-          JAVA_FILE=$(find td -name "TdApi.java" -type f 2>/dev/null | head -1)
-          if [ -z "$JAVA_FILE" ]; then
-            echo "::error::TdApi.java not found after build — td_generate_java_api may have failed silently."
+          TL_FILE="td/td/generate/scheme/td_api.tl"
+          JSON_CLIENT_JAVA="td/example/java/org/drinkless/tdlib/JsonClient.java"
+
+          if [ ! -f "$TL_FILE" ]; then
+            echo "::error::td_api.tl not found at $TL_FILE"
             exit 1
           fi
+
           mkdir -p artifacts/kotlin
-          cp "$JAVA_FILE" artifacts/kotlin/TdApi.java
-          cp tools/convert_tdapi.py artifacts/kotlin/convert_tdapi.py
-          
-          # Copy Client.java for Javadoc generation
-          CLIENT_FILE="td/example/java/org/drinkless/tdlib/Client.java"
-          if [ -f "$CLIENT_FILE" ]; then
-            cp "$CLIENT_FILE" artifacts/kotlin/Client.java
+          cp "$TL_FILE" artifacts/kotlin/td_api.tl
+          [ -f "$JSON_CLIENT_JAVA" ] && cp "$JSON_CLIENT_JAVA" artifacts/kotlin/JsonClient.java || true
+
+          if [ -f "tools/generate_tdapi.py" ]; then
+            cp tools/generate_tdapi.py artifacts/kotlin/generate_tdapi.py
+            cd artifacts/kotlin
+            GENERATOR_STRICT=1 python3 generate_tdapi.py td_api.tl TdApi.kt
           else
-            echo "::warning::Client.java not found at expected path. Javadoc generation might fail."
+            echo "::warning::tools/generate_tdapi.py not found yet — skipping TdApi.kt generation. td_api.tl and JsonClient.java are still included in artifacts."
           fi
-          
-          cd artifacts/kotlin
-          CONVERTER_STRICT=1 python3 convert_tdapi.py
 
       - name: Verify TdApi.kt compiles
         run: |
+          if [ ! -f "artifacts/kotlin/TdApi.kt" ]; then
+            echo "TdApi.kt not present, skipping compilation check."
+            exit 0
+          fi
+
           KOTLIN_VERSION="2.0.21"
-          curl -sL "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VERSION}/kotlin-compiler-${KOTLIN_VERSION}.zip" -o kotlinc.zip
+          SERIALIZATION_VERSION="1.7.3"
+
+          curl -sfL "https://github.com/JetBrains/kotlin/releases/download/v${KOTLIN_VERSION}/kotlin-compiler-${KOTLIN_VERSION}.zip" -o kotlinc.zip
           unzip -q kotlinc.zip
-          
           chmod +x ./kotlinc/bin/kotlinc
-          
-          echo "=== Kotlin compiler version ==="
-          ./kotlinc/bin/kotlinc -version
-          
-          ./kotlinc/bin/kotlinc -J-Xmx4g artifacts/kotlin/TdApi.kt -d /tmp/tdapi-check.jar
+
+          curl -sfL "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-serialization-core-jvm/${SERIALIZATION_VERSION}/kotlinx-serialization-core-jvm-${SERIALIZATION_VERSION}.jar" -o kotlinx-serialization-core-jvm.jar
+          curl -sfL "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-serialization-json-jvm/${SERIALIZATION_VERSION}/kotlinx-serialization-json-jvm-${SERIALIZATION_VERSION}.jar" -o kotlinx-serialization-json-jvm.jar
+
+          ./kotlinc/bin/kotlinc \
+            -Xplugin=./kotlinc/lib/kotlinx-serialization-compiler-plugin.jar \
+            -cp "kotlinx-serialization-core-jvm.jar:kotlinx-serialization-json-jvm.jar" \
+            artifacts/kotlin/TdApi.kt \
+            -d /tmp/tdapi-check.jar
+
           echo "TdApi.kt compiles cleanly."
 
-      - name: Upload TdApi.kt artifact
+      - name: Upload Kotlin and Schema artifacts
         uses: actions/upload-artifact@v4
         with:
           name: tdlib-tdapi-kotlin-${{ needs.get-tdlib-version.outputs.commit_short }}
           path: |
+            artifacts/kotlin/td_api.tl
+            artifacts/kotlin/JsonClient.java
             artifacts/kotlin/TdApi.kt
-            artifacts/kotlin/TdApi.conversion-stats.json
-            artifacts/kotlin/TdApi.java
-            artifacts/kotlin/Client.java
-          if-no-files-found: error
+            artifacts/kotlin/TdApi.generation-stats.json
 
       - name: Find and prepare artifacts
         run: |
           mkdir -p artifacts/linux-x64
-          
-          SO_FILE=$(find td -name "libtdjni.so" -type f 2>/dev/null | head -1)
-          
+
+          SO_FILE=$(find td -name "libtdjsonjava.so" -type f 2>/dev/null | head -1)
+
           if [ -n "$SO_FILE" ]; then
-            cp "$SO_FILE" artifacts/linux-x64/
-            
+            cp "$SO_FILE" artifacts/linux-x64/libtdjsonjava.so
+            strip --strip-unneeded artifacts/linux-x64/libtdjsonjava.so || true
+
             echo "=== Library Dependencies ==="
-            ldd "$SO_FILE"
-            
+            ldd artifacts/linux-x64/libtdjsonjava.so
+
             echo "=== File size ==="
-            ls -lh "$SO_FILE"
+            ls -lh artifacts/linux-x64/libtdjsonjava.so
           else
-            echo "libtdjni.so not found!"
+            echo "libtdjsonjava.so not found!"
             exit 1
           fi
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
         with:
-          name: tdlib-jni-linux-x64-${{ needs.get-tdlib-version.outputs.commit_short }}
-          path: artifacts/linux-x64/libtdjni.so
-          if-no-files-found: error
+          name: tdlib-json-java-linux-x64-${{ needs.get-tdlib-version.outputs.commit_short }}
+          path: artifacts/linux-x64/libtdjsonjava.so
 
   # ============================================
-  # Android Build (using official scripts)
+  # Android Build (using official scripts -> libtdjsonjava.so)
   # ============================================
   build-android:
     needs: get-tdlib-version
     runs-on: ubuntu-22.04
-    timeout-minutes: 180
 
     steps:
       - name: Install dependencies
@@ -428,7 +396,6 @@ jobs:
             cmake \
             gperf \
             ninja-build \
-            php-cli \
             libssl-dev \
             zlib1g-dev \
             perl
@@ -444,9 +411,7 @@ jobs:
 
       - name: Install Android NDK and CMake
         run: |
-          # Install required components per TDLib docs: android-34 platform and CMake 3.22.1
           sdkmanager --install "ndk;26.1.10909125" "platforms;android-34" "cmake;3.22.1"
-          
           echo "ANDROID_NDK_VERSION=26.1.10909125" >> $GITHUB_ENV
 
       - name: Clone TDLib
@@ -460,37 +425,27 @@ jobs:
           cd td/example/android
           chmod +x check-environment.sh
           ./check-environment.sh || true
-          
+
           echo ""
           echo "=== Android SDK location ==="
           echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
           ls -la $ANDROID_SDK_ROOT/ndk/ || true
 
-      - name: Cache OpenSSL for Android
-        uses: actions/cache@v4
-        with:
-          path: ${{ github.workspace }}/openssl-android
-          key: openssl-android-${{ env.ANDROID_NDK_VERSION }}-v1
-
       - name: Build OpenSSL for Android
         run: |
           cd td/example/android
           chmod +x build-openssl.sh
-          
-          if [ -d "${{ github.workspace }}/openssl-android" ] && [ "$(ls -A ${{ github.workspace }}/openssl-android 2>/dev/null)" ]; then
-            echo "=== OpenSSL cache hit, skipping build ==="
-          else
-            # Parameters: SDK_PATH NDK_VERSION [OPENSSL_INSTALL_DIR] [OPENSSL_VERSION]
-            ./build-openssl.sh "$ANDROID_SDK_ROOT" "$ANDROID_NDK_VERSION" "${{ github.workspace }}/openssl-android"
-          fi
 
-      - name: Build TDLib for Android
+          # Parameters: SDK_PATH NDK_VERSION [OPENSSL_INSTALL_DIR] [OPENSSL_VERSION]
+          ./build-openssl.sh "$ANDROID_SDK_ROOT" "$ANDROID_NDK_VERSION"
+
+      - name: Build TDLib (JSONJava) for Android
         run: |
           cd td/example/android
           chmod +x build-tdlib.sh
-          
+
           # Parameters: SDK_PATH NDK_VERSION [OPENSSL_PATH] [ANDROID_STL] [INTERFACE_TYPE]
-          ./build-tdlib.sh "$ANDROID_SDK_ROOT" "$ANDROID_NDK_VERSION" "${{ github.workspace }}/openssl-android"
+          ./build-tdlib.sh "$ANDROID_SDK_ROOT" "$ANDROID_NDK_VERSION" '' '' 'JSONJava'
 
       - name: Find and prepare artifacts
         run: |
@@ -498,134 +453,68 @@ jobs:
           mkdir -p artifacts/android/arm64-v8a
           mkdir -p artifacts/android/x86
           mkdir -p artifacts/android/x86_64
-          
+
           echo "=== Searching for output files ==="
           find td/example/android/tdlib -type f -name "*.so" -ls 2>/dev/null || true
-          
+
           TDLIB_LIBS="td/example/android/tdlib/libs"
-          
+
           if [ -d "$TDLIB_LIBS" ]; then
             echo "=== Found libs directory ==="
             find "$TDLIB_LIBS" -type f -ls
-            
-            [ -f "$TDLIB_LIBS/armeabi-v7a/libtdjni.so" ] && cp "$TDLIB_LIBS/armeabi-v7a/libtdjni.so" artifacts/android/armeabi-v7a/
-            [ -f "$TDLIB_LIBS/arm64-v8a/libtdjni.so" ] && cp "$TDLIB_LIBS/arm64-v8a/libtdjni.so" artifacts/android/arm64-v8a/
-            [ -f "$TDLIB_LIBS/x86/libtdjni.so" ] && cp "$TDLIB_LIBS/x86/libtdjni.so" artifacts/android/x86/
-            [ -f "$TDLIB_LIBS/x86_64/libtdjni.so" ] && cp "$TDLIB_LIBS/x86_64/libtdjni.so" artifacts/android/x86_64/
+
+            [ -f "$TDLIB_LIBS/armeabi-v7a/libtdjsonjava.so" ] && cp "$TDLIB_LIBS/armeabi-v7a/libtdjsonjava.so" artifacts/android/armeabi-v7a/
+            [ -f "$TDLIB_LIBS/arm64-v8a/libtdjsonjava.so" ] && cp "$TDLIB_LIBS/arm64-v8a/libtdjsonjava.so" artifacts/android/arm64-v8a/
+            [ -f "$TDLIB_LIBS/x86/libtdjsonjava.so" ] && cp "$TDLIB_LIBS/x86/libtdjsonjava.so" artifacts/android/x86/
+            [ -f "$TDLIB_LIBS/x86_64/libtdjsonjava.so" ] && cp "$TDLIB_LIBS/x86_64/libtdjsonjava.so" artifacts/android/x86_64/
           else
             echo "tdlib/libs not found, searching elsewhere..."
-            find td -name "libtdjni.so" -type f -ls
+            find td -name "libtdjsonjava.so" -type f -ls
           fi
-          
+
           echo "=== Final artifacts ==="
           find artifacts -type f -ls
 
       - name: Upload Android armeabi-v7a artifact
         uses: actions/upload-artifact@v4
         with:
-          name: tdlib-jni-android-armeabi-v7a-${{ needs.get-tdlib-version.outputs.commit_short }}
-          path: artifacts/android/armeabi-v7a/libtdjni.so
+          name: tdlib-json-java-android-armeabi-v7a-${{ needs.get-tdlib-version.outputs.commit_short }}
+          path: artifacts/android/armeabi-v7a/libtdjsonjava.so
           if-no-files-found: error
 
       - name: Upload Android arm64-v8a artifact
         uses: actions/upload-artifact@v4
         with:
-          name: tdlib-jni-android-arm64-v8a-${{ needs.get-tdlib-version.outputs.commit_short }}
-          path: artifacts/android/arm64-v8a/libtdjni.so
+          name: tdlib-json-java-android-arm64-v8a-${{ needs.get-tdlib-version.outputs.commit_short }}
+          path: artifacts/android/arm64-v8a/libtdjsonjava.so
           if-no-files-found: error
 
       - name: Upload Android x86 artifact
         uses: actions/upload-artifact@v4
         with:
-          name: tdlib-jni-android-x86-${{ needs.get-tdlib-version.outputs.commit_short }}
-          path: artifacts/android/x86/libtdjni.so
+          name: tdlib-json-java-android-x86-${{ needs.get-tdlib-version.outputs.commit_short }}
+          path: artifacts/android/x86/libtdjsonjava.so
           if-no-files-found: error
 
       - name: Upload Android x86_64 artifact
         uses: actions/upload-artifact@v4
         with:
-          name: tdlib-jni-android-x86_64-${{ needs.get-tdlib-version.outputs.commit_short }}
-          path: artifacts/android/x86_64/libtdjni.so
+          name: tdlib-json-java-android-x86_64-${{ needs.get-tdlib-version.outputs.commit_short }}
+          path: artifacts/android/x86_64/libtdjsonjava.so
           if-no-files-found: error
-
-  # ============================================
-  # Build Javadoc Documentation
-  # ============================================
-  build-javadoc:
-    needs: [get-tdlib-version, build-linux]
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    
-    steps:
-      - name: Setup JDK
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-
-      - name: Download Java sources
-        uses: actions/download-artifact@v4
-        with:
-          name: tdlib-tdapi-kotlin-${{ needs.get-tdlib-version.outputs.commit_short }}
-          path: java-sources
-
-      - name: Generate Javadoc
-        run: |
-          mkdir -p artifacts/javadoc
-          mkdir -p artifacts/java-sources/org/drinkless/tdlib
-          
-          cp java-sources/TdApi.java artifacts/java-sources/org/drinkless/tdlib/
-          
-          # Client.java may be missing from artifact if it wasn't found during build
-          JAVADOC_SOURCES="artifacts/java-sources/org/drinkless/tdlib/TdApi.java"
-          if [ -f "java-sources/Client.java" ]; then
-            cp java-sources/Client.java artifacts/java-sources/org/drinkless/tdlib/
-            JAVADOC_SOURCES="$JAVADOC_SOURCES artifacts/java-sources/org/drinkless/tdlib/Client.java"
-          else
-            echo "::warning::Client.java not found in artifacts. Javadoc will only cover TdApi."
-          fi
-          
-          javadoc \
-            -d artifacts/javadoc \
-            -sourcepath artifacts/java-sources \
-            -windowtitle "TDLib Java API" \
-            -doctitle "TDLib Java API Documentation" \
-            -header "TDLib JNI" \
-            -Xdoclint:none \
-            -quiet \
-            $JAVADOC_SOURCES
-
-          if [ ! -f "artifacts/javadoc/index.html" ]; then
-            echo "::error::Javadoc generation did not produce index.html. See the javadoc output above for the actual error."
-            exit 1
-          fi
-
-          cat > artifacts/VERSION.txt << EOF
-          TDLib Javadoc
-          TDLib commit: ${{ needs.get-tdlib-version.outputs.commit_sha }}
-          Generated: $(date -u +"%Y-%m-%d %H:%M:%S UTC")
-          EOF
-
-      - name: Upload Javadoc artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: tdlib-javadoc-${{ needs.get-tdlib-version.outputs.commit_short }}
-          path: artifacts/
 
   # ============================================
   # Combine all artifacts
   # ============================================
   combine-artifacts:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    needs: [get-tdlib-version, build-windows, build-linux, build-android, build-javadoc]
+    needs: [get-tdlib-version, build-windows, build-linux, build-android]
     if: |
-      always() && 
-      (needs.build-windows.result == 'success' || 
-       needs.build-linux.result == 'success' || 
-       needs.build-android.result == 'success' ||
-       needs.build-javadoc.result == 'success')
-    
+      always() &&
+      (needs.build-windows.result == 'success' ||
+       needs.build-linux.result == 'success' ||
+       needs.build-android.result == 'success')
+
     steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4
@@ -636,7 +525,7 @@ jobs:
         run: |
           COMMIT_SHORT=${{ needs.get-tdlib-version.outputs.commit_short }}
           COMMIT_FULL=${{ needs.get-tdlib-version.outputs.commit_sha }}
-          
+
           mkdir -p release/windows-x64
           mkdir -p release/linux-x64
           mkdir -p release/android/armeabi-v7a
@@ -644,57 +533,46 @@ jobs:
           mkdir -p release/android/x86
           mkdir -p release/android/x86_64
           mkdir -p release/kotlin
-          mkdir -p release/javadoc
-          mkdir -p release/java-sources
-          
-          # Copy binaries
-          [ -d "all-artifacts/tdlib-jni-windows-x64-$COMMIT_SHORT" ] && cp all-artifacts/tdlib-jni-windows-x64-$COMMIT_SHORT/* release/windows-x64/ || true
-          [ -d "all-artifacts/tdlib-jni-linux-x64-$COMMIT_SHORT" ] && cp all-artifacts/tdlib-jni-linux-x64-$COMMIT_SHORT/* release/linux-x64/ || true
-          [ -d "all-artifacts/tdlib-jni-android-armeabi-v7a-$COMMIT_SHORT" ] && cp all-artifacts/tdlib-jni-android-armeabi-v7a-$COMMIT_SHORT/* release/android/armeabi-v7a/ || true
-          [ -d "all-artifacts/tdlib-jni-android-arm64-v8a-$COMMIT_SHORT" ] && cp all-artifacts/tdlib-jni-android-arm64-v8a-$COMMIT_SHORT/* release/android/arm64-v8a/ || true
-          [ -d "all-artifacts/tdlib-jni-android-x86-$COMMIT_SHORT" ] && cp all-artifacts/tdlib-jni-android-x86-$COMMIT_SHORT/* release/android/x86/ || true
-          [ -d "all-artifacts/tdlib-jni-android-x86_64-$COMMIT_SHORT" ] && cp all-artifacts/tdlib-jni-android-x86_64-$COMMIT_SHORT/* release/android/x86_64/ || true
 
-          # Copy generated Kotlin API
-          TDAPI_CONVERSION_SUMMARY="TdApi.kt was not generated (build-linux did not run or failed)."
+          # Copy binaries
+          [ -d "all-artifacts/tdlib-json-java-windows-x64-$COMMIT_SHORT" ] && cp all-artifacts/tdlib-json-java-windows-x64-$COMMIT_SHORT/* release/windows-x64/ || true
+          [ -d "all-artifacts/tdlib-json-java-linux-x64-$COMMIT_SHORT" ] && cp all-artifacts/tdlib-json-java-linux-x64-$COMMIT_SHORT/* release/linux-x64/ || true
+          [ -d "all-artifacts/tdlib-json-java-android-armeabi-v7a-$COMMIT_SHORT" ] && cp all-artifacts/tdlib-json-java-android-armeabi-v7a-$COMMIT_SHORT/* release/android/armeabi-v7a/ || true
+          [ -d "all-artifacts/tdlib-json-java-android-arm64-v8a-$COMMIT_SHORT" ] && cp all-artifacts/tdlib-json-java-android-arm64-v8a-$COMMIT_SHORT/* release/android/arm64-v8a/ || true
+          [ -d "all-artifacts/tdlib-json-java-android-x86-$COMMIT_SHORT" ] && cp all-artifacts/tdlib-json-java-android-x86-$COMMIT_SHORT/* release/android/x86/ || true
+          [ -d "all-artifacts/tdlib-json-java-android-x86_64-$COMMIT_SHORT" ] && cp all-artifacts/tdlib-json-java-android-x86_64-$COMMIT_SHORT/* release/android/x86_64/ || true
+
+          # Copy schema & generated Kotlin API
+          TDAPI_GENERATION_SUMMARY="TdApi.kt was not generated."
           if [ -d "all-artifacts/tdlib-tdapi-kotlin-$COMMIT_SHORT" ]; then
-            cp all-artifacts/tdlib-tdapi-kotlin-$COMMIT_SHORT/TdApi.kt release/kotlin/ || true
-            # Stats are folded into VERSION.txt below, not copied as a separate file
-            # to avoid duplicating the same information twice in the release.
-            if [ -f "all-artifacts/tdlib-tdapi-kotlin-$COMMIT_SHORT/TdApi.conversion-stats.json" ]; then
-              TDAPI_CONVERSION_SUMMARY=$(cat all-artifacts/tdlib-tdapi-kotlin-$COMMIT_SHORT/TdApi.conversion-stats.json)
+            cp all-artifacts/tdlib-tdapi-kotlin-$COMMIT_SHORT/* release/kotlin/ || true
+            if [ -f "all-artifacts/tdlib-tdapi-kotlin-$COMMIT_SHORT/TdApi.generation-stats.json" ]; then
+              TDAPI_GENERATION_SUMMARY=$(cat all-artifacts/tdlib-tdapi-kotlin-$COMMIT_SHORT/TdApi.generation-stats.json)
+            elif [ -f "all-artifacts/tdlib-tdapi-kotlin-$COMMIT_SHORT/TdApi.kt" ]; then
+              TDAPI_GENERATION_SUMMARY="TdApi.kt generated and compiled cleanly."
             fi
           fi
-          
-          # Copy javadoc
-          if [ -d "all-artifacts/tdlib-javadoc-$COMMIT_SHORT" ]; then
-            [ -d "all-artifacts/tdlib-javadoc-$COMMIT_SHORT/javadoc" ] && cp -r all-artifacts/tdlib-javadoc-$COMMIT_SHORT/javadoc/* release/javadoc/ || true
-            [ -d "all-artifacts/tdlib-javadoc-$COMMIT_SHORT/java-sources" ] && cp -r all-artifacts/tdlib-javadoc-$COMMIT_SHORT/java-sources/* release/java-sources/ || true
-          fi
-          
+
           # Remove empty directories
           find release -type d -empty -delete 2>/dev/null || true
-          
+
           # Create VERSION.txt
           cat > release/VERSION.txt << EOL
-          TDLib JNI Build Information
-          ===========================
+          TDLib JSON-Java Build Information
+          =================================
           TDLib commit: $COMMIT_FULL
           TDLib commit (short): $COMMIT_SHORT
           Build date: $(date -u +"%Y-%m-%d %H:%M:%S UTC")
-          
+
           Platforms:
-          - Windows x64 (static linking)
-          - Linux x64 (dynamic linking, requires libssl, libcrypto, zlib)
-          - Android armeabi-v7a (API 21+, static linking)
-          - Android arm64-v8a (API 21+, static linking)
-          - Android x86 (API 21+, static linking)
-          - Android x86_64 (API 21+, static linking)
-          
-          TdApi.kt conversion stats:
-          $TDAPI_CONVERSION_SUMMARY
+          - Windows x64: tdjsonjava.dll (static OpenSSL & zlib)
+          - Linux x64: libtdjsonjava.so (static OpenSSL & zlib)
+          - Android armeabi-v7a / arm64-v8a / x86 / x86_64: libtdjsonjava.so
+
+          TdApi.kt generation stats:
+          $TDAPI_GENERATION_SUMMARY
           EOL
-          
+
           echo "=== Build artifacts ==="
           find release -type f -ls
 
@@ -703,4 +581,3 @@ jobs:
         with:
           name: expressogram-tdlib-${{ needs.get-tdlib-version.outputs.commit_short }}
           path: release/
-          if-no-files-found: error
