@@ -322,6 +322,43 @@ jobs:
             echo "::warning::tools/generate_tdapi.py not found yet — skipping TdApi.kt generation. td_api.tl and JsonClient.java are still included in artifacts."
           fi
 
+      - name: Verify TdApi.kt completeness
+        run: |
+          if [ ! -f "artifacts/kotlin/TdApi.kt" ]; then
+            echo "TdApi.kt not present, skipping completeness check."
+            exit 0
+          fi
+
+          python3 << 'EOF'
+          import json
+          import sys
+
+          with open("artifacts/kotlin/td_api.tl", encoding="utf-8") as f:
+              lines = [
+                  l.strip() for l in f
+                  if l.strip() and not l.strip().startswith("//") and not l.strip().startswith("---")
+              ]
+
+          stmts = " ".join(lines).split(";")
+          builtin = {"double", "string", "int32", "int53", "int64", "bytes", "boolFalse", "boolTrue", "vector"}
+          expected_count = sum(
+              1 for s in stmts
+              if s.strip() and s.strip().split()[0] not in builtin
+          )
+
+          with open("artifacts/kotlin/TdApi.generation-stats.json", encoding="utf-8") as f:
+              stats = json.load(f)
+
+          actual_count = int(stats["objects"]) + int(stats["functions"])
+          warnings_count = int(stats["warnings_count"])
+
+          print(f"Completeness check: td_api.tl={expected_count}, generated={actual_count}, warnings={warnings_count}")
+
+          if expected_count != actual_count or warnings_count != 0:
+              print(f"::error::Completeness check failed! expected={expected_count}, actual={actual_count}, warnings={warnings_count}")
+              sys.exit(1)
+          EOF
+
       - name: Verify TdApi.kt compiles
         run: |
           if [ ! -f "artifacts/kotlin/TdApi.kt" ]; then
@@ -574,15 +611,4 @@ jobs:
           - Linux x64: libtdjsonjava.so (static OpenSSL & zlib)
           - Android armeabi-v7a / arm64-v8a / x86 / x86_64: libtdjsonjava.so
 
-          TdApi.kt generation stats:
-          $TDAPI_GENERATION_SUMMARY
-          EOL
-
-          echo "=== Build artifacts ==="
-          find release -type f -ls
-
-      - name: Upload combined release
-        uses: actions/upload-artifact@v4
-        with:
-          name: expressogram-tdlib-${{ needs.get-tdlib-version.outputs.commit_short }}
-          path: release/
+          TdApi.kt g
