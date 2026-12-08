@@ -376,7 +376,7 @@ jobs:
           curl -sfL "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-serialization-core-jvm/${SERIALIZATION_VERSION}/kotlinx-serialization-core-jvm-${SERIALIZATION_VERSION}.jar" -o kotlinx-serialization-core-jvm.jar
           curl -sfL "https://repo1.maven.org/maven2/org/jetbrains/kotlinx/kotlinx-serialization-json-jvm/${SERIALIZATION_VERSION}/kotlinx-serialization-json-jvm-${SERIALIZATION_VERSION}.jar" -o kotlinx-serialization-json-jvm.jar
 
-          ./kotlinc/bin/kotlinc \
+          JAVA_OPTS="-Xmx4g -Xms512m" ./kotlinc/bin/kotlinc \
             -Xplugin=./kotlinc/lib/kotlinx-serialization-compiler-plugin.jar \
             -cp "kotlinx-serialization-core-jvm.jar:kotlinx-serialization-json-jvm.jar" \
             artifacts/kotlin/TdApi.kt \
